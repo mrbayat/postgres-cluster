@@ -1,0 +1,200 @@
+# ==============================================================================
+# PostgreSQL 15 High-Availability cluster (1 primary + 2 streaming replicas)
+# fronted by HAProxy implementing a CQRS-style split:
+#   - write endpoint (5000) -> always the primary
+#   - read endpoint  (5001) -> load-balanced across the two replicas
+# No Patroni/Stolon/repmgr - plain official postgres:15 image, custom
+# entrypoint scripts + docker-compose only.
+# ==============================================================================
+
+networks:
+  shared_network:
+    external: true
+
+volumes:
+  pg_primary_data:
+  pg_replica1_data:
+  pg_replica2_data:
+
+services:
+
+  postgres-primary:
+    image: registry.hamdocker.ir/matfa/docker-images/postgres:15
+    container_name: postgres-primary
+    hostname: postgres-primary
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      REPLICATION_USER: ${REPLICATION_USER}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD}
+      HAPROXY_CHECK_USER: ${HAPROXY_CHECK_USER}
+      HAPROXY_CHECK_PASSWORD: ${HAPROXY_CHECK_PASSWORD}
+      PGDATA: /var/lib/postgresql/data/pgdata
+      PGBOUNCER_AUTH_USER: ${PGBOUNCER_AUTH_USER}
+      PGBOUNCER_AUTH_PASSWORD: ${PGBOUNCER_AUTH_PASSWORD}
+    volumes:
+      - pg_primary_data:/var/lib/postgresql/data
+      - ./config/primary/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./config/primary/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./config/primary/init-scripts:/docker-entrypoint-initdb.d:ro
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+    networks:
+      - shared_network
+    ports:
+      - "127.0.0.1:5432:5432"   # direct access, optional - remove in production if not needed
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB} -h 127.0.0.1"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  postgres-replica-1:
+    image: registry.hamdocker.ir/matfa/docker-images/postgres:15
+    container_name: postgres-replica-1
+    hostname: postgres-replica-1
+    restart: always
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    environment:
+      PGDATA: /var/lib/postgresql/data/pgdata
+      PRIMARY_HOST: ${PRIMARY_HOST:-postgres-primary}
+      PRIMARY_PORT: ${PRIMARY_PORT:-5432}
+      REPLICATION_USER: ${REPLICATION_USER}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD}
+      REPLICATION_SLOT: replica1_slot
+    volumes:
+      - pg_replica1_data:/var/lib/postgresql/data
+      - ./config/replica/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./config/replica/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./scripts/replica-entrypoint.sh:/usr/local/bin/replica-entrypoint.sh:ro
+    entrypoint: ["/usr/local/bin/replica-entrypoint.sh"]
+    networks:
+      - shared_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -h 127.0.0.1 && psql -U ${POSTGRES_USER} -d ${POSTGRES_DB} -tAc 'SELECT pg_is_in_recovery()' | grep -q t"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  postgres-replica-2:
+    image: registry.hamdocker.ir/matfa/docker-images/postgres:15
+    container_name: postgres-replica-2
+    hostname: postgres-replica-2
+    restart: always
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    environment:
+      PGDATA: /var/lib/postgresql/data/pgdata
+      PRIMARY_HOST: ${PRIMARY_HOST:-postgres-primary}
+      PRIMARY_PORT: ${PRIMARY_PORT:-5432}
+      REPLICATION_USER: ${REPLICATION_USER}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD}
+      REPLICATION_SLOT: replica2_slot
+    volumes:
+      - pg_replica2_data:/var/lib/postgresql/data
+      - ./config/replica/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./config/replica/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./scripts/replica-entrypoint.sh:/usr/local/bin/replica-entrypoint.sh:ro
+    entrypoint: ["/usr/local/bin/replica-entrypoint.sh"]
+    networks:
+      - shared_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -h 127.0.0.1 && psql -U ${POSTGRES_USER} -d ${POSTGRES_DB} -tAc 'SELECT pg_is_in_recovery()' | grep -q t"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  haproxy:
+    image: registry.hamdocker.ir/matfa/docker-images/haproxy:2.9-alpine
+    container_name: pg-haproxy
+    restart: always
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+      postgres-replica-1:
+        condition: service_healthy
+      postgres-replica-2:
+        condition: service_healthy
+    volumes:
+      - ./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks:
+      - shared_network
+    ports:
+      - "5000:5000"   # WRITE endpoint -> primary only
+      - "127.0.0.1:5001:5001"   # READ endpoint  -> load-balanced replicas
+      - "127.0.0.1:7000:7000"   # HAProxy stats dashboard (http://localhost:7000)
+
+  pgbouncer-write:
+    image: edoburu/pgbouncer:v1.25.2-p0
+    container_name: pgbouncer-write
+    hostname: pgbouncer-write
+    restart: always
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      PGBOUNCER_AUTH_USER: ${PGBOUNCER_AUTH_USER}
+      PGBOUNCER_AUTH_PASSWORD: ${PGBOUNCER_AUTH_PASSWORD}
+      PG_HOST: postgres-primary
+      PG_PORT: "5432"
+      SERVER_IDLE_TIMEOUT: "600"
+    volumes:
+      - ./pgbouncer/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - ./pgbouncer/entrypoint.sh:/usr/local/bin/pgbouncer-entrypoint.sh:ro
+    entrypoint: ["/bin/sh", "/usr/local/bin/pgbouncer-entrypoint.sh"]
+    networks:
+      - shared_network
+    ports:
+      - "6432:6432"
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 $$(cat /tmp/pgbouncer.pid)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  pgbouncer-read:
+    image: edoburu/pgbouncer:v1.25.2-p0
+    container_name: pgbouncer-read
+    hostname: pgbouncer-read
+    restart: always
+    depends_on:
+      postgres-replica-1:
+        condition: service_healthy
+      postgres-replica-2:
+        condition: service_healthy
+      haproxy:
+        condition: service_started
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      PGBOUNCER_AUTH_USER: ${PGBOUNCER_AUTH_USER}
+      PGBOUNCER_AUTH_PASSWORD: ${PGBOUNCER_AUTH_PASSWORD}
+      PG_HOST: haproxy
+      PG_PORT: "5001"
+      SERVER_IDLE_TIMEOUT: "20"
+    volumes:
+      - ./pgbouncer/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - ./pgbouncer/entrypoint.sh:/usr/local/bin/pgbouncer-entrypoint.sh:ro
+    entrypoint: ["/bin/sh", "/usr/local/bin/pgbouncer-entrypoint.sh"]
+    networks:
+      - shared_network
+    ports:
+      - "6433:6432"
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 $$(cat /tmp/pgbouncer.pid)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
