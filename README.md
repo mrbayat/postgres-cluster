@@ -21,7 +21,7 @@
 ## راه‌اندازی
 
 ```bash
-cp .env.example .env
+cp .env.sample .env
 ```
 
 همهٔ رمزها را در `.env` پر کنید. برای ساخت رمز:
@@ -213,7 +213,7 @@ scripts/restore.sh --time "2026-12-13 14:30:00+03:30"
 
 ```
 docker-compose.yml
-.env.example
+.env.sample
 docker/postgres/          Dockerfile و اسکریپت‌های داخل ایمیج (entrypoint، زمان‌بند backup، bootstrap)
 config/patroni/           patroni.yml
 config/postgres/          postgresql.conf (production) و postgresql.dev.conf

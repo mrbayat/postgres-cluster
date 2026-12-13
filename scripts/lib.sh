@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-[ -f .env ] || { echo "ERROR: .env not found. Run: cp .env.example .env" >&2; exit 1; }
+[ -f .env ] || { echo "ERROR: .env not found. Run: cp .env.sample .env" >&2; exit 1; }
 # .env is deliberately NOT sourced: Compose and bash parse quotes and "$"
 # differently, so a password could silently differ. Values that are needed are
 # read from the environment of the running containers instead (node_env).
