@@ -1,0 +1,110 @@
+# ==============================================================================
+# Patroni configuration shared by all three nodes.
+#
+# Per-node values and every secret come from environment variables set in
+# docker-compose.yml (PATRONI_NAME, PATRONI_*_CONNECT_ADDRESS, PATRONI_*_PASSWORD,
+# PATRONI_ETCD3_HOSTS ...), so this file contains no credentials.
+#
+# Where a PostgreSQL setting lives:
+#   1. bootstrap.dcs.postgresql.parameters  -> settings that MUST be identical on
+#      every node. Stored in etcd at first bootstrap; later change them with
+#      `patronictl edit-config` (editing this file afterwards has no effect).
+#   2. config/postgres/postgresql.conf      -> all tuning (memory, I/O, WAL,
+#      autovacuum, logging). Edit the file, then `patronictl reload` / `restart`.
+#   3. postgresql.parameters below          -> the few settings Patroni and
+#      pgBackRest depend on. They override 1 and 2.
+# ==============================================================================
+
+scope: pg-cluster
+namespace: /service/
+
+restapi:
+  listen: 0.0.0.0:8008
+
+bootstrap:
+  dcs:
+    ttl: 30
+    loop_wait: 10
+    retry_timeout: 10
+    maximum_lag_on_failover: 1048576        # 1MB - an async replica further behind is never promoted
+    primary_start_timeout: 300
+    # Keep the primary writable if etcd is unreachable but all members still
+    # see each other (all etcd members share this host, see README).
+    failsafe_mode: true
+    # Zero-data-loss failover: one replica is kept synchronous and only that
+    # replica may be promoted. If no replica is available Patroni falls back to
+    # asynchronous commits instead of blocking writes.
+    synchronous_mode: true
+    synchronous_node_count: 1
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        max_connections: 300
+        max_worker_processes: 24
+        max_prepared_transactions: 0
+        max_locks_per_transaction: 128
+        wal_level: replica
+        hot_standby: "on"
+        wal_log_hints: "on"
+        max_wal_senders: 10
+        max_replication_slots: 10
+        wal_keep_size: 2GB
+        track_commit_timestamp: "off"
+
+  initdb:
+    - encoding: UTF8
+    # Built-in C.UTF-8: fastest comparisons and immune to index corruption after
+    # OS/glibc upgrades. Use COLLATE "fa-x-icu" (ICU) where Persian ordering matters.
+    - locale-provider: builtin
+    - builtin-locale: C.UTF-8
+    - locale: C.UTF-8
+    - data-checksums
+
+  post_bootstrap: /usr/local/bin/post-bootstrap.sh
+
+postgresql:
+  listen: 0.0.0.0:5432
+  data_dir: /var/lib/postgresql/pgdata
+  bin_dir: /usr/lib/postgresql/19/bin
+  pgpass: /tmp/pgpass
+  use_unix_socket: true
+  custom_conf: /etc/postgresql/postgresql.conf
+
+  parameters:
+    unix_socket_directories: /var/run/postgresql
+    password_encryption: scram-sha-256
+    archive_mode: "on"
+    archive_command: pgbackrest --stanza=main archive-push %p
+    archive_timeout: 300                    # at most 5 minutes of WAL outside the archive
+
+  # "samenet" = any subnet this container is attached to. The nodes are only
+  # attached to the internal cluster network, so no subnet is hard-coded here.
+  pg_hba:
+    - local   all          postgres                    peer
+    - local   all          all                         scram-sha-256
+    - host    all          all          127.0.0.1/32   scram-sha-256
+    - host    all          all          ::1/128        scram-sha-256
+    - host    replication  replicator   samenet        scram-sha-256
+    - host    all          all          samenet        scram-sha-256
+
+  # New/re-initialised replicas are restored from the backup repository first
+  # (fast, no load on the primary) and fall back to pg_basebackup.
+  create_replica_methods:
+    - pgbackrest
+    - basebackup
+  pgbackrest:
+    command: pgbackrest --stanza=main --delta restore
+    keep_data: true
+    no_params: true
+  basebackup:
+    checkpoint: fast
+  recovery_conf:
+    restore_command: pgbackrest --stanza=main archive-get %f "%p"
+
+  # A former primary that cannot be rewound is rebuilt automatically.
+  remove_data_directory_on_rewind_failure: true
+  remove_data_directory_on_diverged_timelines: true
+
+tags:
+  clonefrom: true

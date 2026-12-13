@@ -1,28 +1,27 @@
 #!/bin/bash
-# Prints a quick health/replication summary of the whole cluster.
-set -Eeo pipefail
-cd "$(dirname "$0")/.."
-set -a; source .env; set +a
+# One-screen health summary: containers, Patroni topology, replication, backups.
+. "$(dirname "$0")/lib.sh"
 
-echo "== Container status =="
-docker compose ps
+echo "== Containers =="
+dc ps --format 'table {{.Name}}\t{{.Status}}'
 
-echo
-echo "== Primary: pg_stat_replication (should list 2 rows, one per replica) =="
-docker compose exec -T postgres-primary \
-  psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c \
-  "SELECT application_name, client_addr, state, sync_state, replay_lag FROM pg_stat_replication;"
+node=$(any_node) || die "no PostgreSQL node is running"
 
 echo
-echo "== Primary: replication slots =="
-docker compose exec -T postgres-primary \
-  psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c \
-  "SELECT slot_name, slot_type, active, restart_lsn FROM pg_replication_slots;"
+echo "== Patroni topology =="
+dc exec -T "$node" patronictl list
 
-for r in postgres-replica-1 postgres-replica-2; do
-  echo
-  echo "== $r: recovery status =="
-  docker compose exec -T "$r" \
-    psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c \
-    "SELECT pg_is_in_recovery() AS in_recovery, now() - pg_last_xact_replay_timestamp() AS replication_delay;"
-done
+echo
+echo "== Replication (as seen by the primary) =="
+psql_primary -d postgres -c \
+  "SELECT application_name, state, sync_state, replay_lag,
+          pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)) AS behind
+     FROM pg_stat_replication ORDER BY 1;" \
+  -c "SELECT slot_name, active, wal_status,
+             pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retained_wal
+        FROM pg_replication_slots ORDER BY 1;" \
+  -c "SELECT archived_count, failed_count, last_archived_wal, last_archived_time, last_failed_time
+        FROM pg_stat_archiver;"
+
+echo "== Backups =="
+dc exec -T "$node" pgbackrest info
